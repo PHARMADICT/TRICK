@@ -250,7 +250,7 @@ function renderGrid() {
     const img = /^data:image\/(jpeg|png|webp);base64,/.test(c.img || '') ? c.img : '';
     const vis = img ? `<div class="vis photo"><img src="${img}" alt="${esc(c.name)}" loading="lazy"></div>`
       : `<div class="vis" style="${t.bg};color:${tc}"><div class="row between"><span class="tag">${esc(c.brand)}</span>${f > 0 ? `<span class="tag">${fq(f)}×</span>` : ''}</div><b style="font-size:10px">PRODUCT</b></div>`;
-    return `<article class="tile" data-id="${esc(c.id)}">${vis}<div class="ft"><div class="nm">${esc(c.name)}</div><div class="pr">AED ${m2(c.price)}</div></div></article>`;
+    return `<article class="tile" data-id="${esc(c.id)}">${vis}<div class="ft"><div style="min-width:0"><div class="nm">${esc(c.name)}</div><div class="pr">AED ${m2(c.price)}</div></div><button class="pen" data-edit="${esc(c.id)}" aria-label="Edit ${esc(c.name)}">✏️</button></div></article>`;
   }).join('');
 }
 function rowHtml(e) {
@@ -362,7 +362,63 @@ function clearDate(list) {
 }
 
 // ---------- Events ----------
-$('grid').addEventListener('click', ev => { const t = ev.target.closest('.tile'); if (t && cat[t.dataset.id]) tapMed(cat[t.dataset.id], t); });
+// ---------- Medicine tile editor: add, edit, photo upload (180x180 JPEG), delete ----------
+let medId = null, medImg = '';
+const okImg = s => /^data:image\/(jpeg|png|webp);base64,/.test(s || '') && s.length <= 350000 ? s : '';
+function prevImg() {
+  const b = $('medPrev'); b.textContent = 'No photo';
+  if (medImg) { const i = new Image(); i.src = medImg; i.alt = 'Medicine photo preview'; b.textContent = ''; b.appendChild(i); }
+  $('medRmImg').hidden = !medImg;
+}
+function openMed(id) {
+  commitBuf();
+  medId = id && cat[id] ? id : null;
+  const c = medId ? cat[medId] : { brand: 'W-H', name: '', fullName: '', price: '', img: '' };
+  $('medTitle').textContent = medId ? '📷 Edit medicine & photo' : '➕ Add new medicine tile';
+  $('mBrand').value = c.brand; $('mPrice').value = c.price; $('mShort').value = c.name; $('mFull').value = c.fullName;
+  $('mDel').hidden = !medId; $('medFile').value = ''; medImg = c.img || ''; prevImg(); $('medDlg').showModal();
+}
+$('medFile').addEventListener('change', ev => {
+  const f = ev.target.files?.[0]; if (!f) return;
+  if (!f.type.startsWith('image/') || f.size > 8 * 1024 * 1024) { toast('Choose an image under 8 MB'); return; }
+  const r = new FileReader();
+  r.onload = () => {
+    const im = new Image();
+    im.onload = () => {
+      const cv = document.createElement('canvas'); cv.width = cv.height = 180;
+      const x = cv.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 180, 180);
+      const s = Math.min(im.width, im.height);
+      x.drawImage(im, (im.width - s) / 2, (im.height - s) / 2, s, s, 0, 0, 180, 180);
+      medImg = okImg(cv.toDataURL('image/jpeg', 0.72)); prevImg(); toast('📷 Photo compressed & ready');
+    };
+    im.onerror = () => toast('Unsupported image file');
+    im.src = r.result;
+  };
+  r.onerror = () => toast('Image read failed');
+  r.readAsDataURL(f);
+});
+$('medRmImg').addEventListener('click', () => { medImg = ''; prevImg(); });
+$('mSave').addEventListener('click', () => {
+  const b = norm($('mBrand').value || 'GEN').slice(0, 48), short = norm($('mShort').value).slice(0, 160);
+  if (!short) return toast('Enter a medicine short name');
+  const full = norm($('mFull').value || short).slice(0, 240), price = Math.max(0, parseFloat($('mPrice').value) || 0);
+  snap();
+  const id = medId || `custom_${hash(b + '|' + full)}`, prev = cat[id];
+  cat[id] = { id, brand: b, name: short, fullName: full, price, img: okImg(medImg), clicks: prev?.clicks || 0, barcodes: prev?.barcodes || [], updatedAt: Date.now(), deleted: false };
+  mark('c', id); renderGrid(); $('medDlg').close(); toast(`Saved ${short}`);
+});
+$('mDel').addEventListener('click', () => {
+  if (!medId || !cat[medId]) return;
+  if (!confirm(`Remove "${cat[medId].name}" from your catalog? Past sales stay intact.`)) return;
+  snap(); cat[medId] = { ...cat[medId], deleted: true, updatedAt: Date.now() };
+  mark('c', medId); renderGrid(); $('medDlg').close(); toast('Medicine deleted');
+});
+$('addTileBtn').addEventListener('click', () => openMed(null));
+$('grid').addEventListener('click', ev => {
+  const pen = ev.target.closest('.pen');
+  if (pen) { ev.stopPropagation(); return openMed(pen.dataset.edit); }
+  const t = ev.target.closest('.tile'); if (t && cat[t.dataset.id]) tapMed(cat[t.dataset.id], t);
+});
 $('chips').addEventListener('click', ev => { const b = ev.target.closest('.chip'); if (!b) return; brand = b.dataset.b; renderChips(); renderGrid(); });
 $('search').addEventListener('input', renderGrid);
 $('sortBtn').addEventListener('click', () => { sort = sort === 'FREQ' ? 'AZ' : 'FREQ'; $('sortBtn').textContent = sort === 'FREQ' ? '🔥 Most Used' : '🔤 A–Z'; renderGrid(); });

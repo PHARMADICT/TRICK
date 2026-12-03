@@ -31,6 +31,7 @@
       <div class="row">
         <input id="search" class="grow" type="text" placeholder="🔍 Search medicine or brand…">
         <button id="sortBtn" class="btn green-soft">🔥 Most Used</button>
+        <button id="addTileBtn" class="btn green">+ Tile</button>
       </div>
       <div id="chips" class="scroll row chips"></div>
       <div id="grid" class="grid"></div>
@@ -90,6 +91,24 @@
   <label class="lbl">Unit price (AED)</label><input id="ePrice" type="number" step="0.01" min="0">
   <label class="lbl">Sold place</label><input id="ePlace" type="text">
   <div class="row between"><button id="eDel" class="btn danger" value="del">🗑️ Delete</button><button id="eSave" class="btn green" value="ok">✓ Save</button></div>
+</form></dialog>
+
+<dialog id="medDlg"><form method="dialog">
+  <h3 id="medTitle">📷 Edit medicine &amp; photo</h3>
+  <div class="row">
+    <div id="medPrev" class="prev">No photo</div>
+    <div class="grow">
+      <label class="btn green" style="display:inline-block">📷 Upload photo<input id="medFile" type="file" accept="image/*" hidden></label>
+      <button id="medRmImg" type="button" class="btn danger" hidden>Remove</button>
+      <p class="sub">Auto-cropped 180×180 JPEG for fast cloud sync.</p>
+    </div>
+  </div>
+  <div class="row"><div class="grow"><label class="lbl">Brand code</label><input id="mBrand" type="text" placeholder="W-H"></div>
+    <div class="grow"><label class="lbl">Unit price (AED)</label><input id="mPrice" type="number" step="0.01" min="0" placeholder="189.00"></div></div>
+  <label class="lbl">Short tile name</label><input id="mShort" type="text" placeholder="MAGNESIUM GLYCINATE">
+  <label class="lbl">Full description (exports &amp; ledger)</label><input id="mFull" type="text" maxlength="240" placeholder="WHITE HEALTH MAGNESIUM GLYCINATE">
+  <div class="row between"><button id="mDel" type="button" class="btn danger">🗑️ Delete</button>
+    <div class="row"><button class="btn" value="no">Cancel</button><button id="mSave" type="button" class="btn green">✓ Save Medicine</button></div></div>
 </form></dialog>
 
 <dialog id="askDlg"><form method="dialog">
