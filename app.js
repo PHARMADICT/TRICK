@@ -1,0 +1,436 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+import { getFirestore, doc, setDoc, collection, query, where, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+// ============================================================================
+// PASTE YOUR FIREBASE KEYS HERE (Firebase console > Project settings > Your apps > Web app)
+// Also enable: Authentication > Sign-in method > Anonymous, and create a Firestore database.
+// ============================================================================
+const FIREBASE_CONFIG = {
+  apiKey: "PASTE_API_KEY",
+  authDomain: "PASTE_PROJECT_ID.firebaseapp.com",
+  projectId: "PASTE_PROJECT_ID",
+  storageBucket: "PASTE_PROJECT_ID.appspot.com",
+  messagingSenderId: "PASTE_SENDER_ID",
+  appId: "PASTE_APP_ID"
+};
+
+const $ = id => document.getElementById(id);
+const SCHEMA = 2, MAX_UNDO = 100, DELAY = 3000;
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const norm = s => String(s || '').trim().toUpperCase().replace(/\s+/g, ' ');
+const hash = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); };
+const iso = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const dd = i => String(i).split('-').reverse().join('-');
+const fq = q => Number.isInteger(+q) ? String(+q) : String(parseFloat((+q).toFixed(4)));
+const m2 = n => (+n || 0).toFixed(2);
+const hm = () => { const d = new Date(); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+const cleanWs = r => String(r || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'vysakh-main';
+const validIso = v => /^\d{4}-\d{2}-\d{2}$/.test(String(v)) && !isNaN(new Date(v + 'T00:00:00Z'));
+
+let ws = 'vysakh-main', tab = 'entries', date = iso(), brand = 'ALL', sort = 'FREQ', ledF = 'ALL';
+let cat = {}, ent = {};
+let meta = { storeList: [...DEFAULT_STORES], activeStore: DEFAULT_STORES[0], storeNames: {}, globalCommission: 10, reportSentUpTo: '', amountReceived: 0, updatedAt: 0 };
+let undoS = [], redoS = [], queue = new Set(), deviceId = '';
+let db = null, ready = false, unsubs = [];
+
+// ---------- Fingerprint + conflict resolution (unchanged rules) ----------
+const fp = (d, full, price, place) => {
+  const nd = String(d || iso()).trim();
+  return `ent_${nd.replace(/-/g, '')}_${hash(`${nd}|${norm(full)}|${Number(price || 0).toFixed(2)}|${norm(place || meta.activeStore || 'DUBAI MALL')}`)}`;
+};
+const cmp = (a, b) => {
+  if (!b) return 1;
+  const t = (+a.updatedAt || 0) - (+b.updatedAt || 0); if (t) return t;
+  const v = String(a.updatedBy || '').localeCompare(String(b.updatedBy || '')); if (v) return v;
+  return hash(JSON.stringify(a)).localeCompare(hash(JSON.stringify(b)));
+};
+const seed = () => DEFAULT_CATALOG.forEach(i => {
+  const same = Object.values(cat).some(c => c && norm(c.brand) === norm(i.brand) && norm(c.fullName) === norm(i.fullName));
+  if (!cat[i.id] && !same) cat[i.id] = { ...i, barcodes: [], updatedAt: 0, deleted: false };
+});
+const fullOf = m => {
+  if (m.fullName) return norm(m.fullName);
+  const p = BRAND_PREFIX[m.brand] || ''; const n = norm(m.name);
+  return p && !n.startsWith(p.trim()) ? (p + n).trim() : n;
+};
+const activeEnt = () => Object.values(ent).filter(e => e && !e.deleted && +e.qty > 0);
+const entOn = d => activeEnt().filter(e => e.date === d).sort((a, b) => a.fullName.localeCompare(b.fullName));
+const dates = () => [...new Set(activeEnt().map(e => e.date))].sort();
+
+// ---------- Offline-first storage: IndexedDB, localStorage fallback ----------
+const KEY = () => `vysakh_tracker_state_v${SCHEMA}_${ws}`;
+let dbp = null, saveT = null;
+const idb = () => dbp || (dbp = new Promise(r => {
+  try { const q = indexedDB.open('vysakh-master-sales', 1); q.onupgradeneeded = () => q.result.createObjectStore('workspace-state'); q.onsuccess = () => r(q.result); q.onerror = q.onblocked = () => r(null); } catch (e) { r(null); }
+}));
+async function idbGet(k) { const d = await idb(); if (!d) return null; return new Promise(r => { try { const q = d.transaction('workspace-state').objectStore('workspace-state').get(k); q.onsuccess = () => r(q.result || null); q.onerror = () => r(null); } catch (e) { r(null); } }); }
+async function idbSet(k, v) { const d = await idb(); if (!d) return false; return new Promise(r => { try { const t = d.transaction('workspace-state', 'readwrite'); t.objectStore('workspace-state').put(v, k); t.oncomplete = () => r(true); t.onerror = t.onabort = () => r(false); } catch (e) { r(false); } }); }
+async function saveNow() {
+  const p = { schemaVersion: SCHEMA, savedAt: Date.now(), cat, ent, meta, queue: [...queue] };
+  if (await idbSet(KEY(), p)) return;
+  try { localStorage.setItem(KEY(), JSON.stringify(p)); } catch (e) { toast('Storage full — export a JSON backup'); }
+}
+const persist = () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 250); };
+async function loadLocal() {
+  let raw = await idbGet(KEY());
+  if (!raw) { try { raw = JSON.parse(localStorage.getItem(KEY())); } catch (e) { raw = null; } }
+  if (!raw || typeof raw !== 'object') return;
+  cat = {}; ent = {};
+  Object.values(raw.cat || {}).forEach(c => { if (c && c.id && c.name) cat[c.id] = c; });
+  Object.values(raw.ent || {}).forEach(e => { if (e && e.id && validIso(e.date) && e.fullName && +e.qty >= 0 && +e.price >= 0) ent[e.id] = e; });
+  if (raw.meta) meta = { ...meta, ...raw.meta };
+  queue = new Set(raw.queue || []);
+}
+
+// ---------- Cloud sync (anonymous auth + workspace-filtered onSnapshot) ----------
+function setCloud(mode, label) {
+  const b = $('cloudBtn'); b.className = 'cloud ' + (mode === 'synced' ? '' : mode === 'sync' ? 'sync' : 'warn');
+  b.textContent = (mode === 'synced' ? '☁️ ' : mode === 'sync' ? '🔄 ' : '⚠️ ') + label;
+}
+const col = n => collection(db, n);
+async function initCloud() {
+  if (!FIREBASE_CONFIG.apiKey || FIREBASE_CONFIG.apiKey.startsWith('PASTE')) { setCloud('off', 'Offline (add Firebase keys)'); return; }
+  try {
+    setCloud('sync', 'Connecting...');
+    const app = initializeApp(FIREBASE_CONFIG);
+    db = getFirestore(app);
+    await signInAnonymously(getAuth(app));
+    ready = true; listen(); flush();
+  } catch (e) { console.error('Cloud init failed', e); ready = false; setCloud('off', 'Offline (local queue)'); }
+}
+function listen() {
+  if (!ready) return;
+  unsubs.forEach(f => f()); unsubs = [];
+  const q = n => query(col(n), where('workspaceId', '==', ws));
+  const err = e => { console.error(e); setCloud('off', 'Offline (local queue)'); };
+  unsubs.push(onSnapshot(q('vysakh_entries'), s => {
+    s.forEach(d => { const x = d.data(); if (x && x.id && validIso(x.date) && (!ent[x.id] || cmp(x, ent[x.id]) > 0)) ent[x.id] = x; });
+    setCloud('synced', 'Cloud Synced'); renderAll();
+  }, err));
+  unsubs.push(onSnapshot(q('vysakh_catalog'), s => {
+    s.forEach(d => { const x = d.data(); if (x && x.id && (!cat[x.id] || cmp(x, cat[x.id]) > 0)) cat[x.id] = x; });
+    seed(); renderGrid(); persist();
+  }, err));
+  unsubs.push(onSnapshot(q('vysakh_settings'), s => {
+    s.forEach(d => { const x = d.data(); if (x && cmp(x, meta) > 0) meta = { ...meta, ...x }; });
+    renderAll(); renderStores();
+  }, err));
+}
+const mark = (k, id = '') => { queue.add(k + ':' + id); persist(); flush(); };
+let flushing = false;
+async function flush() {
+  if (!ready || flushing || !navigator.onLine || !queue.size) return;
+  flushing = true; setCloud('sync', 'Syncing...');
+  try {
+    for (const key of [...queue]) {
+      const [k, ...r] = key.split(':'), id = r.join(':');
+      const safe = id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+      if (k === 'e' && ent[id]) await setDoc(doc(db, 'vysakh_entries', `${ws}__${safe}`), { ...ent[id], updatedBy: deviceId, workspaceId: ws });
+      else if (k === 'c' && cat[id]) await setDoc(doc(db, 'vysakh_catalog', `${ws}__${safe}`), { ...cat[id], updatedBy: deviceId, workspaceId: ws });
+      else if (k === 'm') await setDoc(doc(db, 'vysakh_settings', ws), { ...meta, updatedBy: deviceId, workspaceId: ws });
+      queue.delete(key);
+    }
+    setCloud('synced', 'Cloud Synced'); $('syncInfo').textContent = 'Last synced ' + new Date().toLocaleTimeString();
+  } catch (e) { console.error('Flush failed', e); setCloud('off', 'Offline (local queue)'); }
+  flushing = false; persist();
+}
+
+// ---------- 100-step undo / redo ----------
+const snapStr = () => JSON.stringify({ ent, cat, meta });
+function snap() { undoS.push(snapStr()); if (undoS.length > MAX_UNDO) undoS.shift(); redoS = []; updUR(); }
+function updUR() { $('undoBtn').disabled = !undoS.length; $('redoBtn').disabled = !redoS.length; }
+function restore(s) {
+  const p = JSON.parse(s), prev = ent, prevC = cat, now = Date.now();
+  ent = p.ent; cat = p.cat; meta = { ...p.meta, updatedAt: now };
+  Object.keys(prev).forEach(k => { if (!ent[k]) ent[k] = { ...prev[k], deleted: true, qty: 0 }; });
+  Object.keys(ent).forEach(k => { if (JSON.stringify(prev[k]) !== JSON.stringify(ent[k])) { ent[k].updatedAt = now; mark('e', k); } });
+  Object.keys(cat).forEach(k => { if (JSON.stringify(prevC[k]) !== JSON.stringify(cat[k])) { cat[k].updatedAt = now; mark('c', k); } });
+  mark('m'); renderStores(); renderAll();
+}
+function doUndo() { if (!undoS.length) return; redoS.push(snapStr()); restore(undoS.pop()); updUR(); toast('↩️ Undid last action'); }
+function doRedo() { if (!redoS.length) return; undoS.push(snapStr()); restore(redoS.pop()); updUR(); toast('↪️ Redid action'); }
+
+// ---------- Delay-show tap buffer ----------
+let buf = null, bufTimer = null;
+function startCountdown() {
+  const bar = $('rcBar'); clearTimeout(bufTimer);
+  bar.style.transition = 'none'; bar.style.transform = 'scaleX(1)'; void bar.offsetWidth;
+  bar.style.transition = `transform ${DELAY}ms linear`; bar.style.transform = 'scaleX(0)';
+  bufTimer = setTimeout(commitBuf, DELAY);
+}
+function paintBanner() {
+  if (!buf) { $('banner').hidden = true; return; }
+  $('banner').hidden = false;
+  $('rcTitle').textContent = `[${buf.med.brand}] ${buf.med.name}`;
+  $('rcMeta').textContent = `+${fq(buf.qty)} · AED ${m2(buf.qty * buf.med.price)}`;
+}
+function tapMed(med, tile) {
+  if (tile) { tile.classList.add('tapped'); setTimeout(() => tile.classList.remove('tapped'), 450); }
+  if (buf && buf.med.id !== med.id) commitBuf();
+  if (buf) buf.qty++; else buf = { med, qty: 1, date, place: meta.activeStore };
+  paintBanner(); startCountdown();
+}
+function discardBuf() { clearTimeout(bufTimer); buf = null; paintBanner(); }
+function commitBuf() {
+  clearTimeout(bufTimer);
+  if (!buf) return;
+  const { med, qty, date: d, place } = buf; buf = null; paintBanner();
+  if (qty > 0) addQty(med, qty, d, place);
+}
+function addQty(med, n, d, place) {
+  snap();
+  const now = Date.now(), full = fullOf(med), price = +med.price, id = fp(d, full, price, place), e = ent[id];
+  if (e && !e.deleted) Object.assign(e, { qty: +(+e.qty + n).toFixed(4), time: hm(), updatedAt: now });
+  else ent[id] = { id, date: d, time: hm(), brand: med.brand, name: med.name, fullName: full, qty: n, price, place, productId: med.id, updatedAt: now, deleted: false };
+  med.clicks = (+med.clicks || 0) + n; med.updatedAt = now;
+  if (!meta.storeNames[d]) { meta.storeNames[d] = place; meta.updatedAt = now; mark('m'); }
+  mark('e', id); mark('c', med.id); renderAll();
+  return id;
+}
+
+// ---------- Entry edits (re-key + merge, no duplicates) ----------
+function updEntry(oldId, u) {
+  const o = ent[oldId]; if (!o || o.deleted) return;
+  snap();
+  const now = Date.now(), full = u.fullName !== undefined ? norm(u.fullName) : o.fullName;
+  const price = u.price !== undefined && isFinite(u.price) ? Math.max(0, +u.price) : o.price;
+  const place = u.place !== undefined ? (String(u.place).trim() || meta.activeStore) : o.place;
+  const qty = u.qty !== undefined && isFinite(u.qty) ? Math.max(0, +u.qty) : o.qty;
+  if (qty <= 0) { ent[oldId] = { ...o, qty: 0, deleted: true, updatedAt: now }; mark('e', oldId); return renderAll(); }
+  const nid = fp(o.date, full, price, place);
+  if (nid === oldId) { ent[oldId] = { ...o, fullName: full, qty, price, place, updatedAt: now, deleted: false }; mark('e', oldId); }
+  else {
+    const t = ent[nid];
+    if (t && !t.deleted) { t.qty = +(+t.qty + qty).toFixed(4); t.updatedAt = now; }
+    else ent[nid] = { ...o, id: nid, fullName: full, qty, price, place, updatedAt: now, deleted: false };
+    ent[oldId] = { ...o, qty: 0, deleted: true, updatedAt: now };
+    mark('e', nid); mark('e', oldId);
+  }
+  renderAll();
+}
+
+// ---------- Frequency + green shading ----------
+function freqs() {
+  const sold = {}; activeEnt().forEach(e => { const k = norm(e.fullName || e.name); sold[k] = (sold[k] || 0) + +e.qty; });
+  const scores = {}; let max = 0;
+  Object.values(cat).filter(c => !c.deleted).forEach(c => {
+    const fk = norm(c.fullName), sk = norm(c.name);
+    const s = (sold[fk] || 0) + (fk !== sk ? (sold[sk] || 0) : 0) + (+c.clicks || 0);
+    scores[c.id] = s; if (s > max) max = s;
+  });
+  return { scores, max };
+}
+function getGreenTierStyle(f, max) {
+  const r = max > 0 ? f / max : 0;
+  if (f <= 0) return { bg: 'background:#f0fdf4', dark: true };
+  if (f <= 2 && max > 2) return { bg: 'background:linear-gradient(135deg,#a7f3d0,#d1fae5)', dark: true };
+  if (f >= 10 || (max >= 5 && r >= .8)) return { bg: 'background:linear-gradient(135deg,#065f46,#047857)', dark: false };
+  if (f >= 6 || (max >= 4 && r >= .55)) return { bg: 'background:linear-gradient(135deg,#059669,#10b981)', dark: false };
+  if (f >= 3 || r >= .3) return { bg: 'background:linear-gradient(135deg,#34d399,#6ee7b7)', dark: true };
+  return { bg: 'background:linear-gradient(135deg,#a7f3d0,#d1fae5)', dark: true };
+}
+
+// ---------- Rendering ----------
+function renderAll() { renderGrid(); renderToday(); if (tab === 'ledger') renderLedger(); if (tab === 'history') renderHistory(); persist(); }
+function renderChips() {
+  $('chips').innerHTML = ['ALL', 'W-H', 'K-V', 'H-A', 'P-P', 'PAX', 'G-R'].map(b => `<button class="chip ${b === brand ? 'on' : ''}" data-b="${b}">${b}</button>`).join('');
+}
+function renderStores() {
+  $('storeBar').innerHTML = meta.storeList.map(s => `<button class="store ${s === meta.activeStore ? 'on' : ''}" data-s="${esc(s)}">${esc(s)}</button>`).join('');
+}
+function renderGrid() {
+  const q = $('search').value.trim().toLowerCase(), { scores, max } = freqs();
+  const items = Object.values(cat).filter(c => !c.deleted && (brand === 'ALL' || norm(c.brand) === brand) &&
+    (!q || [c.name, c.fullName, c.brand].some(x => String(x || '').toLowerCase().includes(q))));
+  items.sort((a, b) => (sort === 'FREQ' ? (scores[b.id] || 0) - (scores[a.id] || 0) : 0) || a.name.localeCompare(b.name));
+  if (!items.length) { $('grid').innerHTML = '<div class="empty">No medicines match your search.</div>'; return; }
+  $('grid').innerHTML = items.map(c => {
+    const f = scores[c.id] || 0, t = getGreenTierStyle(f, max), tc = t.dark ? '#0f243d' : '#fff';
+    const img = /^data:image\/(jpeg|png|webp);base64,/.test(c.img || '') ? c.img : '';
+    const vis = img ? `<div class="vis photo"><img src="${img}" alt="${esc(c.name)}" loading="lazy"></div>`
+      : `<div class="vis" style="${t.bg};color:${tc}"><div class="row between"><span class="tag">${esc(c.brand)}</span>${f > 0 ? `<span class="tag">${fq(f)}×</span>` : ''}</div><b style="font-size:10px">PRODUCT</b></div>`;
+    return `<article class="tile" data-id="${esc(c.id)}">${vis}<div class="ft"><div class="nm">${esc(c.name)}</div><div class="pr">AED ${m2(c.price)}</div></div></article>`;
+  }).join('');
+}
+function rowHtml(e) {
+  return `<tr data-id="${esc(e.id)}"><td><span class="gn">[${esc(e.brand)}]</span> <input class="t-name" value="${esc(e.fullName)}" style="width:calc(100% - 44px)"></td>
+  <td><div class="qty"><button data-a="sub">−</button><input class="t-qty" type="number" step="any" min="0" value="${e.qty}"><button data-a="add">+</button></div></td>
+  <td><input class="t-price" type="number" step="0.01" min="0" value="${m2(e.price)}" style="width:84px;text-align:right"></td>
+  <td class="num">${m2(e.qty * e.price)}</td><td><input class="t-place" value="${esc(e.place)}"></td><td><button class="del" data-a="del">✕</button></td></tr>`;
+}
+function renderToday() {
+  $('dateInput').value = date;
+  const l = entOn(date), q = l.reduce((s, e) => s + +e.qty, 0), t = l.reduce((s, e) => s + e.qty * e.price, 0);
+  $('todayTitle').textContent = 'ENTRIES: ' + dd(date); $('todayMeta').textContent = `${fq(q)} units · AED ${m2(t)}`;
+  $('todayBody').innerHTML = l.length ? l.map(rowHtml).join('') : `<tr><td colspan="6" class="empty" style="display:table-cell;padding:26px">No entries for ${dd(date)}. Tap a medicine tile above.</td></tr>`;
+}
+function renderLedger() {
+  const pct = +meta.globalCommission || 0, all = dates();
+  $('pctInput').value = pct; $('pctHead').textContent = `Inc ${pct}%`;
+  if (!all.includes(ledF)) ledF = 'ALL';
+  $('ledDate').innerHTML = `<option value="ALL">ALL DATES (${all.length})</option>` + all.map(d => `<option value="${d}">${dd(d)}</option>`).join('');
+  $('ledDate').value = ledF;
+  const vis = ledF === 'ALL' ? all : [ledF];
+  if (!vis.length) { $('ledBody').innerHTML = '<tr><td colspan="6" class="empty" style="display:table-cell;padding:30px">Ledger is clean. Tap medicines on Entries.</td></tr>'; return; }
+  let h = '', gq = 0, gt = 0;
+  vis.forEach(d => {
+    const l = entOn(d); if (!l.length) return;
+    h += `<tr class="dh"><td colspan="6">STORE: ${esc(meta.storeNames[d] || l[0].place)} &nbsp;|&nbsp; DATE: ${dd(d)}</td></tr>`;
+    let dq = 0, dt = 0;
+    l.forEach(e => { const t = e.qty * e.price; dq += +e.qty; dt += t;
+      h += `<tr data-id="${esc(e.id)}" data-edit="1"><td>[${esc(e.brand)}] ${esc(e.fullName)}</td><td class="num">${fq(e.qty)}</td><td class="num">${m2(e.price)}</td><td class="num">${m2(t)}</td><td class="num gn">${m2(t * pct / 100)}</td><td>${esc(e.place)}</td></tr>`; });
+    h += `<tr class="dt"><td>TOTAL (${dd(d)})</td><td class="num">${fq(dq)}</td><td></td><td class="num">${m2(dt)}</td><td class="num gn">${m2(dt * pct / 100)}</td><td></td></tr>`;
+    gq += dq; gt += dt;
+  });
+  h += `<tr class="gt"><td>GRAND TOTAL (${vis.length} DATE${vis.length === 1 ? '' : 'S'})</td><td class="num">${fq(gq)}</td><td></td><td class="num">AED ${m2(gt)}</td><td class="num">AED ${m2(gt * pct / 100)}</td><td></td></tr>`;
+  $('ledBody').innerHTML = h;
+}
+function renderHistory() {
+  const pct = +meta.globalCommission || 0;
+  $('sentInput').value = meta.reportSentUpTo || ''; $('recvInput').value = meta.amountReceived || ''; $('wsInput').value = ws;
+  const tot = activeEnt().reduce((s, e) => s + e.qty * e.price * pct / 100, 0), rec = +meta.amountReceived || 0;
+  $('hInc').textContent = 'AED ' + m2(tot); $('hRecv').textContent = 'AED ' + m2(rec); $('hPend').textContent = 'AED ' + m2(Math.max(0, tot - rec));
+  const ds = dates().reverse();
+  $('histList').innerHTML = ds.length ? ds.map(d => {
+    const l = entOn(d), t = l.reduce((s, e) => s + e.qty * e.price, 0), sent = meta.reportSentUpTo && d <= meta.reportSentUpTo;
+    return `<div class="hist ${sent ? 'sent' : ''}"><div><b>${dd(d)}</b><div class="sub">${esc(meta.storeNames[d] || l[0].place)} · ${l.length} items</div><div class="sub ${sent ? 'g' : ''}">${sent ? '✓ REPORT SENT' : '● PENDING REPORT'}</div></div>
+    <div class="row"><div style="text-align:right"><b>AED ${m2(t)}</b><div class="sub g">Inc: ${m2(t * pct / 100)}</div></div><button class="btn" data-open="${d}">Open</button><button class="btn wa" data-wa="${d}">💬</button></div></div>`;
+  }).join('') : '<div class="empty" style="padding:20px">No saved sales dates yet.</div>';
+}
+
+// ---------- Exports ----------
+function report(sep) {
+  const csv = sep === ',', pct = +meta.globalCommission || 0;
+  const x = v => { let s = String(v ?? ''); if (csv && /^\s*[=+@-]/.test(s)) s = "'" + s; return csv && /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const ds = dates(); let out = '';
+  ds.forEach((d, i) => {
+    const l = entOn(d), st = meta.storeNames[d] || l[0].place; let q = 0, t = 0, n = 0;
+    out += ['STORE', st, 'DATE', dd(d), '', '', ''].map(x).join(sep) + '\r\n';
+    out += ['ITEM', 'QTY', 'UNIT PRICE (AED)', 'TOTAL (AED)', `INCENTIVE ${pct}% (AED)`, 'DAY SALES', 'SOLD PLACE'].map(x).join(sep) + '\r\n';
+    l.forEach(e => { const tt = e.qty * e.price; q += +e.qty; t += tt; n += tt * pct / 100; out += [e.fullName, fq(e.qty), m2(e.price), m2(tt), m2(tt * pct / 100), m2(tt), e.place || st].map(x).join(sep) + '\r\n'; });
+    out += ['TOTAL', fq(q), '', m2(t), m2(n), m2(t), ''].map(x).join(sep) + '\r\n';
+    if (i < ds.length - 1) out += '\r\n';
+  });
+  return out;
+}
+function waText(list) {
+  const pct = +meta.globalCommission || 0, L = []; let gq = 0, gs = 0;
+  list.forEach(d => {
+    const l = entOn(d); if (!l.length) return; const st = meta.storeNames[d] || l[0].place; let q = 0, t = 0;
+    L.push(`*STORE:* ${st}  |  *DATE:* ${dd(d)}`, '-----------------------------------------');
+    l.forEach(e => { const tt = e.qty * e.price; q += +e.qty; t += tt;
+      L.push(`• *${e.fullName}*`, `   Qty: ${fq(e.qty)}  |  Unit: ${m2(e.price)}  |  *Total: AED ${m2(tt)}*`, `   Incentive (${pct}%): AED ${m2(tt * pct / 100)}  |  Place: ${e.place || st}`); });
+    L.push('-----------------------------------------', `*DAY TOTAL:* Qty: ${fq(q)}  |  *Sales: AED ${m2(t)}*  |  *Incentive: AED ${m2(t * pct / 100)}*`, '');
+    gq += q; gs += t;
+  });
+  if (list.length > 1 && gq) L.push('=========================================', `*GRAND TOTAL (${list.length} DAYS)*`, `Total Units: *${fq(gq)}*`, `Total Sales: *AED ${m2(gs)}*`, `Total Incentive (${pct}%): *AED ${m2(gs * pct / 100)}*`);
+  return L.join('\n');
+}
+const wa = t => t.trim() ? window.open('https://wa.me/?text=' + encodeURIComponent(t), '_blank') : toast('No sales entries to share');
+function download(name, text, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); }
+function copyText(t, ok) { const a = document.createElement('textarea'); a.value = t; a.style.cssText = 'position:fixed;opacity:0'; document.body.appendChild(a); a.select(); try { document.execCommand('copy'); toast(ok); } catch (e) { toast('Copy failed'); } a.remove(); }
+
+// ---------- UI helpers + navigation ----------
+let toastT; function toast(m) { const t = $('toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2200); }
+function ask(title, init, cb) { $('askTitle').textContent = title; $('askField').value = init || ''; const d = $('askDlg'); d.onclose = () => { if (d.returnValue === 'ok') cb($('askField').value); }; d.showModal(); }
+let editId = null;
+function openEdit(id) { const e = ent[id]; if (!e || e.deleted) return; editId = id; $('eQty').value = e.qty; $('ePrice').value = e.price; $('ePlace').value = e.place; $('editDlg').returnValue = ''; $('editDlg').showModal(); }
+$('editDlg').addEventListener('close', () => {
+  const r = $('editDlg').returnValue; if (!editId) return;
+  if (r === 'ok') updEntry(editId, { qty: parseFloat($('eQty').value) || 0, price: parseFloat($('ePrice').value) || 0, place: $('ePlace').value });
+  if (r === 'del') updEntry(editId, { qty: 0 });
+  editId = null;
+});
+function switchTab(t) {
+  commitBuf(); tab = t;
+  ['entries', 'ledger', 'history'].forEach(x => { $('tab-' + x).hidden = x !== t; });
+  document.querySelectorAll('.nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
+  renderAll(); window.scrollTo({ top: 0 });
+}
+function shiftDay(n) { commitBuf(); const [y, m, d] = date.split('-').map(Number); date = iso(new Date(y, m - 1, d + n)); renderToday(); }
+async function switchWs(raw) {
+  const c = cleanWs(raw); if (c === ws) return toast(`Already on "${c}"`);
+  commitBuf(); unsubs.forEach(f => f()); unsubs = []; ws = c; cat = {}; ent = {}; queue = new Set(); undoS = []; redoS = [];
+  meta = { storeList: [...DEFAULT_STORES], activeStore: DEFAULT_STORES[0], storeNames: {}, globalCommission: 10, reportSentUpTo: '', amountReceived: 0, updatedAt: 0 };
+  await loadLocal(); seed(); updUR(); renderStores(); renderAll(); listen(); toast(`☁️ Switched to "${ws}"`);
+}
+function clearDate(list) {
+  snap(); const now = Date.now();
+  list.forEach(e => { ent[e.id] = { ...e, qty: 0, deleted: true, updatedAt: now }; mark('e', e.id); });
+  renderAll(); toast('Cleared (Undo available)');
+}
+
+// ---------- Events ----------
+$('grid').addEventListener('click', ev => { const t = ev.target.closest('.tile'); if (t && cat[t.dataset.id]) tapMed(cat[t.dataset.id], t); });
+$('chips').addEventListener('click', ev => { const b = ev.target.closest('.chip'); if (!b) return; brand = b.dataset.b; renderChips(); renderGrid(); });
+$('search').addEventListener('input', renderGrid);
+$('sortBtn').addEventListener('click', () => { sort = sort === 'FREQ' ? 'AZ' : 'FREQ'; $('sortBtn').textContent = sort === 'FREQ' ? '🔥 Most Used' : '🔤 A–Z'; renderGrid(); });
+$('storeBar').addEventListener('click', ev => { const b = ev.target.closest('.store'); if (!b) return; meta.activeStore = b.dataset.s; meta.updatedAt = Date.now(); renderStores(); mark('m'); });
+$('addStoreBtn').addEventListener('click', () => ask('Add working store', '', v => {
+  const s = v.trim().slice(0, 120); if (!s) return; snap();
+  if (!meta.storeList.includes(s)) meta.storeList.push(s);
+  meta.activeStore = s; meta.updatedAt = Date.now(); renderStores(); mark('m');
+}));
+function rowEvents(ev) {
+  const tr = ev.target.closest('tr[data-id]'); if (!tr) return;
+  const id = tr.dataset.id, e = ent[id]; if (!e) return;
+  if (tr.dataset.edit) return openEdit(id);
+  if (ev.type === 'click') {
+    const a = ev.target.closest('button')?.dataset.a;
+    if (a === 'sub') updEntry(id, { qty: Math.max(0, +e.qty - 1) });
+    if (a === 'add') updEntry(id, { qty: +e.qty + 1 });
+    if (a === 'del') { updEntry(id, { qty: 0 }); toast('Entry removed'); }
+  } else {
+    const c = ev.target.classList;
+    if (c.contains('t-qty')) updEntry(id, { qty: parseFloat(ev.target.value) || 0 });
+    if (c.contains('t-price')) updEntry(id, { price: parseFloat(ev.target.value) || 0 });
+    if (c.contains('t-name') && ev.target.value.trim()) updEntry(id, { fullName: ev.target.value });
+    if (c.contains('t-place')) updEntry(id, { place: ev.target.value });
+  }
+}
+$('todayBody').addEventListener('click', rowEvents); $('todayBody').addEventListener('change', rowEvents);
+$('ledBody').addEventListener('click', rowEvents);
+$('undoBtn').addEventListener('click', () => { commitBuf(); doUndo(); });
+$('redoBtn').addEventListener('click', doRedo);
+$('prevDay').addEventListener('click', () => shiftDay(-1)); $('nextDay').addEventListener('click', () => shiftDay(1));
+$('dateInput').addEventListener('change', ev => { if (ev.target.value) { commitBuf(); date = ev.target.value; renderToday(); } });
+document.querySelectorAll('.nav button').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+$('rcUndo').addEventListener('click', () => { if (buf) { discardBuf(); toast('Tap cancelled'); } else doUndo(); });
+$('rcMinus').addEventListener('click', () => { if (!buf) return; buf.qty--; if (buf.qty <= 0) { discardBuf(); toast('Tap cancelled'); } else { paintBanner(); startCountdown(); } });
+$('rcPlus').addEventListener('click', () => { if (!buf) return; buf.qty++; paintBanner(); startCountdown(); });
+$('rcOk').addEventListener('click', commitBuf);
+$('rcEdit').addEventListener('click', () => { if (!buf) return; const { med, qty, date: d, place } = buf; clearTimeout(bufTimer); buf = null; paintBanner(); openEdit(addQty(med, qty, d, place)); });
+$('waDay').addEventListener('click', () => { commitBuf(); wa(waText([date])); });
+$('waAll').addEventListener('click', () => { commitBuf(); wa(waText(dates())); });
+$('clearDay').addEventListener('click', () => { commitBuf(); const l = entOn(date); if (!l.length) return toast('No entries on this date'); if (confirm(`Remove all ${l.length} entries for ${dd(date)}? (Undo is available)`)) clearDate(l); });
+$('ledDate').addEventListener('change', ev => { ledF = ev.target.value; renderLedger(); });
+$('pctInput').addEventListener('change', ev => { snap(); meta.globalCommission = Math.min(100, Math.max(0, parseFloat(ev.target.value) || 0)); meta.updatedAt = Date.now(); mark('m'); renderAll(); });
+$('tsvBtn').addEventListener('click', () => { const t = report('\t'); t.trim() ? copyText(t, '📋 Formatted TSV copied!') : toast('No data to copy'); });
+$('csvBtn').addEventListener('click', () => { const t = report(','); t.trim() ? download(`VYSAKH-SALES-${dd(date)}.csv`, t, 'text/csv;charset=utf-8;') : toast('No data to export'); });
+$('sentInput').addEventListener('change', ev => { snap(); meta.reportSentUpTo = ev.target.value; meta.updatedAt = Date.now(); mark('m'); renderHistory(); });
+$('recvInput').addEventListener('change', ev => { snap(); meta.amountReceived = Math.max(0, parseFloat(ev.target.value) || 0); meta.updatedAt = Date.now(); mark('m'); renderHistory(); });
+$('histList').addEventListener('click', ev => {
+  const o = ev.target.closest('[data-open]'), w = ev.target.closest('[data-wa]');
+  if (o) { date = o.dataset.open; switchTab('entries'); }
+  if (w) wa(waText([w.dataset.wa]));
+});
+$('wsBtn').addEventListener('click', () => switchWs($('wsInput').value));
+$('syncBtn').addEventListener('click', () => { if (!ready) return toast('⚠️ Cloud unavailable — saved locally'); Object.keys(ent).forEach(k => queue.add('e:' + k)); Object.values(cat).filter(c => c.updatedAt > 0).forEach(c => queue.add('c:' + c.id)); queue.add('m:'); flush(); toast('☁️ Syncing…'); });
+$('cloudBtn').addEventListener('click', () => { switchTab('history'); });
+$('jsonBtn').addEventListener('click', () => download(`VYSAKH-BACKUP-${ws}-${dd(date)}.json`, JSON.stringify({ app: 'VYSAKH Master Sales Tracker', schemaVersion: SCHEMA, workspaceId: ws, exportedAt: new Date().toISOString(), catalogMap: cat, entriesMap: ent, metaState: meta }, null, 2), 'application/json'));
+$('resetBtn').addEventListener('click', () => { commitBuf(); const l = activeEnt(); if (!l.length) return toast('Ledger is already clean'); if (confirm(`Soft-delete all ${l.length} sales in "${ws}"? Catalog is kept; Undo is available.`)) { meta.storeNames = {}; clearDate(l); } });
+window.addEventListener('online', flush);
+window.addEventListener('offline', () => setCloud('off', 'Offline (local queue)'));
+window.addEventListener('pagehide', () => { commitBuf(); saveNow(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { commitBuf(); saveNow(); } });
+
+// ---------- Init ----------
+(async function init() {
+  try { deviceId = localStorage.getItem('vysakh_master_device_id') || ''; } catch (e) { }
+  if (!deviceId) { deviceId = 'dev_' + (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10)); try { localStorage.setItem('vysakh_master_device_id', deviceId); } catch (e) { } }
+  seed(); await loadLocal(); seed();
+  renderChips(); renderStores(); renderAll(); updUR();
+  if (!navigator.onLine) setCloud('off', 'Offline (local queue)');
+  initCloud();
+})();
